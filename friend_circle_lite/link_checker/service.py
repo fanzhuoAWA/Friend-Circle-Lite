@@ -324,6 +324,8 @@ class LinkReachabilityService:
             return False
         if cached.crawl_allowed and website.name not in self.feed_lookup:
             return False
+        if not cached.crawl_allowed and website.name in self.feed_lookup:
+            return False
         return self.store.is_fresh(cached, self.config.max_age_hours)
 
     @staticmethod
