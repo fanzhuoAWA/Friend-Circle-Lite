@@ -19,6 +19,16 @@ from friend_circle_lite.utils.time import format_published_time
 from friend_circle_lite.utils.url import replace_non_domain
 
 
+BROWSER_HEADERS = {
+    **HEADERS_XML,
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) "
+        "Chrome/123.0.0.0 Safari/537.36"
+    ),
+}
+
+
 class FeedDiscoveryService:
     """Discover an RSS or Atom endpoint for a website."""
 
@@ -93,34 +103,38 @@ class FeedParserService:
         The returned articles are normalized to the project's internal domain
         model, while preserving the original public output fields.
         """
-        try:
-            result = self.fetcher.get(feed_url, headers=HEADERS_XML, timeout=timeout, desc="RSS 抓取")
-            self.last_latency = normalize_latency(result.latency)
-            if result.response is None:
-                return []
-            response = result.response
-            # 强制使用 UTF-8 编码，因为 apparent_encoding 可能检测错误
-            response.encoding = "utf-8"
-            text = response.text
-            content_type = response.headers.get("Content-Type", "").lower()
-            json_payload = None
-            if "json" in content_type or text.lstrip().startswith("{"):
-                try:
-                    payload = json.loads(text)
-                    if isinstance(payload, dict) and isinstance(payload.get("items"), list):
-                        json_payload = payload
-                except (ValueError, TypeError):
-                    json_payload = None
-            if json_payload is not None:
-                articles = self._parse_json_feed(json_payload, blog_url)
-            else:
-                feed = feedparser.parse(text)
-                articles = self._parse_xml_feed(feed, blog_url)
-        except Exception as exc:
-            logging.error(f"[RSS 抓取] 解析 RSS 失败：{feed_url}，错误: {exc}")
-            return []
+        for headers in (HEADERS_XML, BROWSER_HEADERS):
+            try:
+                articles = self._fetch_articles(feed_url, blog_url, headers)
+            except Exception as exc:
+                logging.error(f"[RSS 抓取] 解析 RSS 失败：{feed_url}，错误: {exc}")
+                continue
+            if articles:
+                return self._finalize_articles(articles, count)
+        return []
 
-        return self._finalize_articles(articles, count)
+    def _fetch_articles(self, feed_url: str, blog_url: str, headers: dict) -> list[Article]:
+        result = self.fetcher.get(feed_url, headers=headers, timeout=timeout, desc="RSS 抓取")
+        self.last_latency = normalize_latency(result.latency)
+        if result.response is None:
+            return []
+        response = result.response
+        # 强制使用 UTF-8 编码，因为 apparent_encoding 可能检测错误
+        response.encoding = "utf-8"
+        text = response.text
+        content_type = response.headers.get("Content-Type", "").lower()
+        json_payload = None
+        if "json" in content_type or text.lstrip().startswith("{"):
+            try:
+                payload = json.loads(text)
+                if isinstance(payload, dict) and isinstance(payload.get("items"), list):
+                    json_payload = payload
+            except (ValueError, TypeError):
+                json_payload = None
+        if json_payload is not None:
+            return self._parse_json_feed(json_payload, blog_url)
+        feed = feedparser.parse(text)
+        return self._parse_xml_feed(feed, blog_url)
 
     @staticmethod
     def _parse_xml_feed(feed, blog_url: str) -> list[Article]:
