@@ -25,6 +25,7 @@ class FeedDiscoveryService:
     POSSIBLE_FEEDS = [
         ("rss1", "/feed"),        # WordPress / 最常见
         ("rss2", "/feed/"),       # WordPress 兼容写法
+        ("json1", "/feed.json"),  # JSON Feed
         ("rss3", "/rss.xml"),     # 很多传统站点
         ("rss4", "/atom.xml"),    # 静态博客常见（Hugo / Jekyll）
         ("rss5", "/feed.xml"),    # 通用型
@@ -59,8 +60,23 @@ class FeedDiscoveryService:
             if "<rss" in text_head or "<feed" in text_head or "<rdf:rdf" in text_head:
                 return FeedEndpoint(url=feed_url, feed_type=feed_type, source="auto")
 
+            if self._looks_like_json_feed(response):
+                return FeedEndpoint(url=feed_url, feed_type=feed_type, source="auto")
+
         logging.warning(f"[RSS 探测] 未找到 {website_url} 的 RSS 订阅源")
         return None
+
+    @staticmethod
+    def _looks_like_json_feed(response) -> bool:
+        content_type = response.headers.get("Content-Type", "").lower()
+        text = response.text
+        if "json" not in content_type and not text.lstrip().startswith("{"):
+            return False
+        try:
+            payload = json.loads(text)
+        except (ValueError, TypeError):
+            return False
+        return isinstance(payload, dict) and isinstance(payload.get("items"), list)
 
 
 class FeedParserService:
@@ -85,16 +101,34 @@ class FeedParserService:
             response = result.response
             # 强制使用 UTF-8 编码，因为 apparent_encoding 可能检测错误
             response.encoding = "utf-8"
-            feed = feedparser.parse(response.text)
+            text = response.text
+            content_type = response.headers.get("Content-Type", "").lower()
+            json_payload = None
+            if "json" in content_type or text.lstrip().startswith("{"):
+                try:
+                    payload = json.loads(text)
+                    if isinstance(payload, dict) and isinstance(payload.get("items"), list):
+                        json_payload = payload
+                except (ValueError, TypeError):
+                    json_payload = None
+            if json_payload is not None:
+                articles = self._parse_json_feed(json_payload, blog_url)
+            else:
+                feed = feedparser.parse(text)
+                articles = self._parse_xml_feed(feed, blog_url)
         except Exception as exc:
             logging.error(f"[RSS 抓取] 解析 RSS 失败：{feed_url}，错误: {exc}")
             return []
 
+        return self._finalize_articles(articles, count)
+
+    @staticmethod
+    def _parse_xml_feed(feed, blog_url: str) -> list[Article]:
         default_author = feed.feed.author if "author" in feed.feed else ""
         articles: list[Article] = []
 
         for entry in feed.entries:
-            published = self._extract_published_time(entry)
+            published = FeedParserService._extract_published_time(entry)
             article_link = replace_non_domain(entry.link, blog_url) if "link" in entry else ""
             article = Article(
                 title=entry.title if "title" in entry else "",
@@ -106,6 +140,49 @@ class FeedParserService:
             )
             articles.append(article)
 
+        return articles
+
+    @staticmethod
+    def _parse_json_feed(payload: dict, blog_url: str) -> list[Article]:
+        feed_author = ""
+        if isinstance(payload.get("authors"), list) and payload["authors"]:
+            author_item = payload["authors"][0]
+            if isinstance(author_item, dict):
+                feed_author = author_item.get("name", "") or ""
+        elif isinstance(payload.get("author"), dict):
+            feed_author = payload["author"].get("name", "") or ""
+
+        articles: list[Article] = []
+        for item in payload.get("items", []):
+            if not isinstance(item, dict):
+                continue
+            author = feed_author
+            if isinstance(item.get("authors"), list) and item["authors"]:
+                author_item = item["authors"][0]
+                if isinstance(author_item, dict):
+                    author = author_item.get("name", "") or feed_author
+            elif isinstance(item.get("author"), dict):
+                author = item["author"].get("name", "") or feed_author
+
+            raw_link = item.get("url") or item.get("external_url") or item.get("id") or ""
+            published_raw = item.get("date_published") or item.get("date_modified") or ""
+            published = format_published_time(published_raw) if published_raw else ""
+            content = item.get("content_html") or item.get("content_text") or item.get("summary") or ""
+            summary = item.get("summary") or item.get("content_text") or content
+            articles.append(
+                Article(
+                    title=item.get("title") or "",
+                    author=author,
+                    link=replace_non_domain(raw_link, blog_url) if raw_link else "",
+                    published=published,
+                    summary=str(summary),
+                    content=str(content),
+                )
+            )
+        return articles
+
+    @staticmethod
+    def _finalize_articles(articles: list[Article], count: int) -> list[Article]:
         valid_articles = [article for article in articles if article.published]
         
         # 过滤掉无法解析的日期格式
